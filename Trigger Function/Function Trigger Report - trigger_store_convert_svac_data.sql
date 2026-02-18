@@ -77,6 +77,18 @@ DECLARE
 	vehicle_error DECIMAL;
 	vehicle_ef DECIMAL;
 	period_date DATE;
+	max_ef_year INT;
+	max_ce_year INT;
+	period_year INT;
+	fe_som DECIMAL;
+	error_pct_som DECIMAL;
+	max_ie_year INT;
+	max_dm_year INT;
+	error_gwp_refrigerant DECIMAL;
+	calculation_error_error_margin_pct DECIMAL;
+	instrument_error_error_margin_pct DECIMAL;
+	employee_full_name VARCHAR;
+	
 
 -- SVAC Tables
     table_names TEXT[] := ARRAY[
@@ -104,8 +116,11 @@ DECLARE
 		'svac3i8i5_watersupply_upstreams',
 		'svac3i4i1_guest_transports',
 		'svac3i4i2_freight_upstreams',
-		'svac3i9_freight_downstreams'
-
+		'svac3i9_freight_downstreams',
+		'svac36_employee_btravels'
+		--'svac36_travel_departures',
+		--'svac36_travel_inevents',
+		--'svac36_travel_returns'
     ];
 BEGIN
     FOREACH table_name IN ARRAY table_names LOOP 	-- Looping each svac table name (have been declared above)
@@ -199,7 +214,23 @@ BEGIN
 		            (SELECT period_value FROM period_lists WHERE id = $2)',
 		        source_table
 		    );
-		
+
+		ELSIF table_name = 'svac36_employee_btravels' THEN -- SPECIAL CASE FOR SVAC36_EMPLOYEE_BTRAVELS
+			working_sql := format(
+		        'SELECT svac.* FROM %I svac
+					WHERE btravel_startdate >= (SELECT period_value FROM period_lists WHERE id = $1) AND btravel_enddate <= (SELECT period_value FROM period_lists WHERE id = $2)
+		         ',
+		        source_table
+		    );
+		ELSIF table_name = 'svac36_travel_departures' OR table_name = 'svac36_travel_inevents' OR table_name = 'svac36_travel_returns' OR table_name = 'svac36_accommodations' THEN -- SPECIAL CASE FOR SVAC36_EMPLOYEE_BTRAVELS
+			working_sql := format(
+		        'SELECT child.* FROM %I child
+				JOIN svac36_employee_btravels parents ON child.svac36_employee_btravel_id = parents.id
+					WHERE parents.btravel_startdate >= (SELECT period_value FROM period_lists WHERE id = $1) AND btravel_enddate <= (SELECT period_value FROM period_lists WHERE id = $2)
+		         ',
+		        source_table
+		    );
+			
 		ELSE
 		    BEGIN
 		        EXECUTE format(
@@ -277,7 +308,7 @@ BEGIN
                     ELSIF col.column_name = 'period_list_id_period_value' THEN
 						RAISE NOTICE 'period_list_id_period_value!!!!!';
 						IF source_table = 'svac3i3_td_loss_electricities' THEN
-							SELECT pl.period_value FROM period_lists pl INTO period_value_tnd
+							SELECT pl.period_value INTO period_value_tnd FROM period_lists pl
 							JOIN svac21_electricities svac21 ON svac21.period_list_id = pl.id
 							WHERE svac21.id = record_data.svac21_electricity_id;
 							args := array_append(args, COALESCE(period_value_tnd::TEXT, '0'));
@@ -362,9 +393,41 @@ BEGIN
 							WHERE id = record_data.electricitygrid_ef_id;
 							args := array_append(args, emission_factor_grid::TEXT);
 						ELSIF column_exists(source_table, 'source_material_id') THEN
-				            args := array_append(args, 
-									transform_foreignkey('value', 'emission_factors', source_table, 'source_material_id', 'source_material_id', 'source_material_id', 
-													record_data.source_material_id)::TEXT);
+							BEGIN
+								period_date := 
+		                                transform_foreignkey('period_value', 'period_lists', inventory_table, 'id', 'period_list_id', 'id',
+		                                                     (new_json ->> id_inventory_column)::BIGINT);
+								SELECT DATE_PART('year', period_date) INTO period_year;
+								SELECT MAX(ef_year) INTO max_ef_year FROM emission_factors
+								WHERE source_material_id = record_data.source_material_id
+								AND ef_year < period_year;
+	
+								IF max_ef_year IS NULL THEN
+									RAISE NOTICE 'There is no data before year %', year_submit;
+								END IF;
+							
+								-- Fetch emission factor and its unit from the most recent available year
+								SELECT value INTO fe_som FROM emission_factors
+								WHERE source_material_id = record_data.source_material_id AND ef_year = max_ef_year;
+								args := array_append(args, fe_som::TEXT);
+							EXCEPTION
+							 	WHEN OTHERS THEN
+									SELECT DATE_PART('year', record_data.btravel_startdate) INTO period_year;
+									SELECT MAX(ef_year) INTO max_ef_year FROM emission_factors
+									WHERE source_material_id = record_data.source_material_id
+									AND ef_year < period_year;
+	
+									IF max_ef_year IS NULL THEN
+										RAISE NOTICE 'There is no data before year %', year_submit;
+									END IF;
+	
+									
+									-- Fetch emission factor and its unit from the most recent available year
+									SELECT value INTO fe_som FROM emission_factors
+									WHERE source_material_id = record_data.source_material_id AND ef_year = max_ef_year;
+									args := array_append(args, fe_som::TEXT);
+							END;
+							
 							--RAISE NOTICE 'emission_factor_id_value %', array_to_string(args, ', ');
 						ELSE
 	                        args := array_append(args, (new_json ->> col.column_name)::TEXT);
@@ -383,7 +446,22 @@ BEGIN
 							WHERE id = record_data.electricitygrid_ef_id;
 							args := array_append(args, error_ef_grid::TEXT);
 						ELSIF column_exists(source_table, 'source_material_id') THEN
-				            args := array_append(args, transform_foreignkey('error_margin_pct', 'calculation_errors', source_table, 'source_material_id', 'source_material_id', 'source_material_id', record_data.source_material_id)::TEXT);
+				            period_date := 
+	                                transform_foreignkey('period_value', 'period_lists', inventory_table, 'id', 'period_list_id', 'id',
+	                                                     (new_json ->> id_inventory_column)::BIGINT);
+							SELECT DATE_PART('year', period_date) INTO period_year;
+							SELECT MAX(ce_year) INTO max_ce_year FROM calculation_errors
+							WHERE source_material_id = record_data.source_material_id
+							AND ce_year < period_year;
+
+							IF max_ce_year IS NULL THEN
+								RAISE NOTICE 'There is no data before year %', year_submit;
+							END IF;
+						
+							-- Fetch emission factor and its unit from the most recent available year
+							SELECT error_margin_pct INTO error_pct_som FROM calculation_errors
+							WHERE source_material_id = record_data.source_material_id AND ce_year = max_ce_year;
+							args := array_append(args, error_pct_som::TEXT);
 							--RAISE NOTICE 'error_margin_calculation_pct %', array_to_string(args, ', ');
 						ELSE
 	                        args := array_append(args, (new_json ->> col.column_name)::TEXT);
@@ -392,23 +470,36 @@ BEGIN
 
 					-- COLUMN : density_value
 			        ELSIF col.column_name = 'density_value' THEN
+						period_date := 
+	                                transform_foreignkey('period_value', 'period_lists', inventory_table, 'id', 'period_list_id', 'id',
+	                                                     (new_json ->> id_inventory_column)::BIGINT);
+						SELECT DATE_PART('year', period_date) INTO period_year;
 					    density_val := NULL;
+						
 					    IF column_exists(source_table, 'brand_material_id') THEN
-					        SELECT density
-					        INTO density_val
-					        FROM density_materials
-					        WHERE brand_material_id = record_data.brand_material_id
-					        LIMIT 1;
+							SELECT MAX(dm_year) INTO max_dm_year FROM density_materials
+							WHERE brand_material_id = record_data.brand_material_id
+							AND dm_year < period_year;
+
+							SELECT density INTO density_val FROM density_materials
+							WHERE brand_material_id = record_data.brand_material_id AND dm_year = max_dm_year;
+												
 					    END IF;
 					
 					    
 					    IF density_val IS NULL
 					       AND source_table IN ('svac12_gases', 'svac16_solidwastes') THEN
+
+						    SELECT MAX(dm.dm_year) INTO max_dm_year FROM density_materials dm
+							JOIN brand_materials bm ON bm.id = dm.brand_material_id
+					        WHERE bm.source_material_id = record_data.source_material_id
+							AND dm_year < period_year;
+							
 					        SELECT dm.density
 					        INTO density_val
 					        FROM density_materials dm
 					        JOIN brand_materials bm ON bm.id = dm.brand_material_id
-					        WHERE bm.source_material_id = record_data.source_material_id
+					        WHERE bm.source_material_id = record_data.source_material_id AND dm_year = max_dm_year
 					        LIMIT 1;
 					    END IF;
 					
@@ -418,6 +509,18 @@ BEGIN
 
 					-- COLUMN : error_margin_instrument_pct
 			        ELSIF col.column_name = 'error_margin_instrument_pct' THEN
+						period_date := 
+	                                transform_foreignkey('period_value', 'period_lists', inventory_table, 'id', 'period_list_id', 'id',
+	                                                     (new_json ->> id_inventory_column)::BIGINT);
+						SELECT DATE_PART('year', period_date) INTO period_year;
+
+						SELECT MAX(ie_year) INTO max_ie_year FROM instrument_errors
+						WHERE data_activity_id = (
+				                    SELECT data_activity_id
+				                    FROM source_materials
+				                    WHERE id = record_data.source_material_id)
+						AND ie_year < period_year;
+						
 						IF column_exists(source_table, 'source_material_id') THEN
 				            args := array_append(args, (
 				                SELECT error_margin_pct::TEXT
@@ -425,7 +528,7 @@ BEGIN
 				                WHERE data_activity_id = (
 				                    SELECT data_activity_id
 				                    FROM source_materials
-				                    WHERE id = record_data.source_material_id
+				                    WHERE id = record_data.source_material_id AND ie_year = max_ie_year
 				                )
 				                LIMIT 1
 				            ));
@@ -435,23 +538,36 @@ BEGIN
 					-- COLUMN : error_margin_density_pct
 			        ELSIF col.column_name = 'error_margin_density_pct' THEN
 					    error_margin_density_val := NULL;
-					
+						period_date := 
+	                                transform_foreignkey('period_value', 'period_lists', inventory_table, 'id', 'period_list_id', 'id',
+	                                                     (new_json ->> id_inventory_column)::BIGINT);
+						SELECT DATE_PART('year', period_date) INTO period_year;
+						
 					    IF column_exists(source_table, 'brand_material_id') THEN
+							SELECT MAX(dm_year) INTO max_dm_year FROM density_materials
+							WHERE brand_material_id = record_data.brand_material_id
+							AND dm_year < period_year; 
+							
 					        SELECT density_error
 					        INTO error_margin_density_val
 					        FROM density_materials
-					        WHERE brand_material_id = record_data.brand_material_id
+					        WHERE brand_material_id = record_data.brand_material_id AND dm_year = max_dm_year
 					        LIMIT 1;
 					    END IF;
 
 					    IF error_margin_density_val IS NULL
 					       AND source_table IN ('svac12_gases', 'svac16_solidwastes') THEN
-					
+
+							SELECT MAX(dm.dm_year) INTO max_dm_year FROM density_materials dm
+							JOIN brand_materials bm ON bm.id = dm.brand_material_id
+					        WHERE bm.source_material_id = record_data.source_material_id
+							AND dm_year < period_year;
+							
 					        SELECT dm.density_error
 					        INTO error_margin_density_val
 					        FROM density_materials dm
 					        JOIN brand_materials bm ON bm.id = dm.brand_material_id
-					        WHERE bm.source_material_id = record_data.source_material_id
+					        WHERE bm.source_material_id = record_data.source_material_id AND dm.dm_year = max_dm_year
 					        LIMIT 1;
 					    END IF;
 					
@@ -830,43 +946,98 @@ BEGIN
 					-- 	    END IF;
 					ELSIF col.column_name = 'emission_factor_value_fuel' THEN
 						SELECT ef.value FROM emission_factors ef INTO emission_factor_value_fuel
-						WHERE ef.id = record_data.source_material_id;
+						WHERE ef.source_material_id = record_data.source_material_id;
 						args := array_append(args, emission_factor_value_fuel::TEXT);
 						
 					ELSIF col.column_name = 'calculation_error_error_margin_pct_fuel' THEN
-						SELECT ce.error_margin_pct FROM calculation_errors ce INTO calculation_error_error_margin_pct_fuel
-						WHERE ce.id = record_data.source_material_id;
+						period_date := 
+	                                transform_foreignkey('period_value', 'period_lists', inventory_table, 'id', 'period_list_id', 'id',
+	                                                     (new_json ->> id_inventory_column)::BIGINT);
+						SELECT DATE_PART('year', period_date) INTO period_year;
+						
+						SELECT MAX(ce.ce_year) INTO max_ce_year FROM calculation_errors ce
+						JOIN vehicle_tech_specifications AS vts ON vts.source_material_id = ce.source_material_id
+						WHERE vts.source_vehicle_id = record_data.source_vehicle_id
+						AND ce_year < period_year;
+						
+						SELECT ce.error_margin_pct INTO calculation_error_error_margin_pct_fuel FROM calculation_errors ce
+						WHERE ce.source_material_id = record_data.source_material_id AND ce_year = max_ce_year;
+						RAISE NOTICE 'calculation_error_error_margin_pct_fuel :::: %',calculation_error_error_margin_pct_fuel;
 						args := array_append(args, calculation_error_error_margin_pct_fuel::TEXT);
+					ELSIF col.column_name = 'calculation_error_error_margin_pct' THEN
+						IF source_table <> 'svac3i1i2_water_supplies' OR source_table <> 'svac3i8i5_watersupply_upstreams' OR source_table <> 'svac3i13i5_watersupply_downstreams' THEN
+							IF record_data.source_vehicle_id IS NULL THEN
+								period_date := 
+			                                transform_foreignkey('period_value', 'period_lists', inventory_table, 'id', 'period_list_id', 'id',
+			                                                     (new_json ->> id_inventory_column)::BIGINT);
+								SELECT DATE_PART('year', period_date) INTO period_year;
+								
+								SELECT MAX(ce.ce_year) INTO max_ce_year FROM calculation_errors ce
+								WHERE ce.source_material_id = record_data.source_material_id AND
+								ce_year < period_year;
+								
+								SELECT ce.error_margin_pct INTO calculation_error_error_margin_pct FROM calculation_errors ce
+								WHERE ce.id = record_data.source_material_id AND ce_year = max_ce_year;
+								args := array_append(args, calculation_error_error_margin_pct::TEXT);
+							END IF;
+						END IF;
+							
+					
 
 					ELSIF col.column_name = 'calculation_error_error_margin_pct_refrigerant' THEN
-						SELECT ef.value INTO gwp_refrigerant FROM emission_factors ef
-						JOIN vehicle_tech_specifications AS vts ON vts.source_material_id = ef.source_material_id
-						WHERE vts.source_vehicle_id = record_data.source_vehicle_id;
-						args := array_append(args, gwp_refrigerant::TEXT);
+						period_date := 
+	                                transform_foreignkey('period_value', 'period_lists', inventory_table, 'id', 'period_list_id', 'id',
+	                                                     (new_json ->> id_inventory_column)::BIGINT);
+						SELECT DATE_PART('year', period_date) INTO period_year;
+
+						
+
+						SELECT MAX(ce.ce_year) INTO max_ce_year FROM calculation_errors ce
+						JOIN vehicle_tech_specifications AS vts ON vts.source_material_id = ce.source_material_id
+						WHERE vts.source_vehicle_id = record_data.source_vehicle_id
+						AND ce_year < period_year;
+						
+						SELECT ce.error_margin_pct INTO error_gwp_refrigerant FROM calculation_errors ce
+						JOIN vehicle_tech_specifications AS vts ON vts.source_material_id = ce.source_material_id
+						WHERE vts.source_vehicle_id = record_data.source_vehicle_id AND ce_year = max_ce_year;
+						args := array_append(args, error_gwp_refrigerant::TEXT);
 						
 					ELSIF col.column_name = 'electricitygrid_ef_emission_factor' THEN
+						period_date := 
+	                                transform_foreignkey('period_value', 'period_lists', inventory_table, 'id', 'period_list_id', 'id',
+	                                                     (new_json ->> id_inventory_column)::BIGINT);
+						SELECT DATE_PART('year', period_date) INTO period_year;
+						
 						SELECT elec.emission_factor FROM electricitygrid_efs elec INTO ev_electricitygrid_ef_emission_factor
 						WHERE elec.grid_name = (SELECT ieg.grid_name
 					    FROM indonesia_electricity_grids ieg
 					    WHERE ST_Contains(
 					        geom,
 					        ST_SetSRID(ST_MakePoint(record_data.ev_startlocation_longitude::DOUBLE PRECISION, record_data.ev_startlocation_latitude::DOUBLE PRECISION), 4326)
-					    ))
+					    )) AND electricity_year = period_year
 					    LIMIT 1;
 						args := array_append(args, ev_electricitygrid_ef_emission_factor::TEXT);
 					ELSIF col.column_name = 'electricitygrid_ef_error_margin_pct' THEN
+						period_date := 
+	                                transform_foreignkey('period_value', 'period_lists', inventory_table, 'id', 'period_list_id', 'id',
+	                                                     (new_json ->> id_inventory_column)::BIGINT);
+						SELECT DATE_PART('year', period_date) INTO period_year;
+						
 						SELECT elec.error_margin_pct FROM electricitygrid_efs elec INTO ev_electricitygrid_ef_emission_factor_error
 						WHERE elec.grid_name = (SELECT ieg.grid_name
 					    FROM indonesia_electricity_grids ieg
 					    WHERE ST_Contains(
 					        geom,
 					        ST_SetSRID(ST_MakePoint(record_data.ev_startlocation_longitude::DOUBLE PRECISION, record_data.ev_startlocation_latitude::DOUBLE PRECISION), 4326)
-					    ))
+					    )) AND electricity_year = period_year
 					    LIMIT 1;
+						RAISE NOTICE 'ev_electricitygrid_ef_emission_factor_error ::::: %',ev_electricitygrid_ef_emission_factor_error;
 						args := array_append(args, ev_electricitygrid_ef_emission_factor_error::TEXT);
+						
 					ELSIF col.column_name = 'electricity_meter_accuracy_error_electricity_instrument_pct' THEN
 						SELECT ema.error_electricity_instrument_pct INTO ev_error_electricity_instrument_pct FROM electricity_meter_accuracies ema
 						WHERE ema.id = record_data.electricity_meter_accuracy_id;
+						RAISE NOTICE 'ev_error_electricity_instrument_pct :::: %',ev_error_electricity_instrument_pct;
 						args := array_append(args, ev_error_electricity_instrument_pct::TEXT);
 						
 					-- TABLE : svac3i1i1_laundry_washes
@@ -881,39 +1052,41 @@ BEGIN
 							WHERE efs.id = record_data.electricitygrid_ef_id;
 					 		args := array_append(args, error_ef_grid::TEXT);
 						ELSE
-	                        args := array_append(args, (new_json ->> col.column_name)::TEXT);
+	                       	args := array_append(args, (new_json ->> col.column_name)::TEXT);
 							RAISE NOTICE '% :::: %', col.column_name, args;
 						END IF;
 						
 					-- TABLE : svac3i1i2_water_supplies
-					ELSIF source_table = 'svac3i1i2_water_supplies' THEN
-						IF col.column_name = 'electricitygrid_efs_emission_factor' THEN
-							SELECT elec.emission_factor FROM electricitygrid_efs elec INTO emission_factor_grid
-							WHERE elec.id = record_data.electricitygrid_ef_id;
-							args := array_append(args, emission_factor_grid::TEXT);
-						ELSEIF col.column_name = 'electricitygrid_efs_error_margin_pct' THEN
-							SELECT elec.error_margin_pct FROM electricitygrid_efs elec INTO error_ef_grid
-							WHERE elec.id = record_data.electricitygrid_ef_id;
-							args := array_append(args, error_ef_grid::TEXT);
-						ELSEIF col.column_name = 'instrument_error_error_margin_pct' THEN
-							SELECT ie.error_margin_pct FROM instrument_errors ie INTO instrument_error_water_supply
-							JOIN source_materials sm ON ie.data_activity_id = sm.data_activity_id WHERE sm.code = 'WATER-SUPPLY';
-							args := array_append(args, instrument_error_water_supply::TEXT);
-						ELSE
-	                        args := array_append(args, (new_json ->> col.column_name)::TEXT);
-							RAISE NOTICE '% :::: %', col.column_name, args;
-						END IF;
+					-- ELSIF source_table = 'svac3i1i2_water_supplies' THEN
+					-- 	IF col.column_name = 'electricitygrid_efs_emission_factor' THEN
+					-- 		SELECT elec.emission_factor FROM electricitygrid_efs elec INTO emission_factor_grid
+					-- 		WHERE elec.id = record_data.electricitygrid_ef_id;
+					-- 		args := array_append(args, emission_factor_grid::TEXT);
+					-- 	ELSEIF col.column_name = 'electricitygrid_efs_error_margin_pct' THEN
+					-- 		SELECT elec.error_margin_pct FROM electricitygrid_efs elec INTO error_ef_grid
+					-- 		WHERE elec.id = record_data.electricitygrid_ef_id;
+					-- 		args := array_append(args, error_ef_grid::TEXT);
+					-- 	ELSEIF col.column_name = 'instrument_error_error_margin_pct' THEN
+					-- 		SELECT ie.error_margin_pct FROM instrument_errors ie INTO instrument_error_water_supply
+					-- 		JOIN source_materials sm ON ie.data_activity_id = sm.data_activity_id WHERE sm.code = 'WATER-SUPPLY';
+					-- 		args := array_append(args, instrument_error_water_supply::TEXT);
+					-- 	ELSE
+	    --                     args := array_append(args, (new_json ->> col.column_name)::TEXT);
+					-- 		RAISE NOTICE '% :::: %', col.column_name, args;
+					-- 	END IF;
 						
 					-- TABLE : svac3i8i5_watersupply_upstreams AND svac3i13i5_watersupply_downstreams
-					ELSIF source_table = 'svac3i8i5_watersupply_upstreams' OR source_table = 'svac3i13i5_watersupply_downstreams' THEN
-						IF col.column_name = 'tenant_id_company_name' THEN
-							SELECT company_name INTO tenant_name FROM tenants WHERE id = record_data.tenant_id;
-							args := array_append(args, tenant_name::TEXT);
-						ELSEIF col.column_name = 'instrument_error_error_margin_pct' THEN
+					ELSIF source_table = 'svac3i1i2_water_supplies' OR source_table = 'svac3i8i5_watersupply_upstreams' OR source_table = 'svac3i13i5_watersupply_downstreams' THEN
+						
+						IF col.column_name = 'instrument_error_error_margin_pct' THEN
+							RAISE NOTICE 'AAAAA INSTRUMENTTTT';
 							SELECT ie.error_margin_pct FROM instrument_errors ie INTO instrument_error_water_supply
 							JOIN source_materials sm ON ie.data_activity_id = sm.data_activity_id WHERE sm.code = 'WATER-SUPPLY';
 							args := array_append(args, instrument_error_water_supply::TEXT);
-						ELSEIF col.column_name = 'electricitygrid_efs_error_margin_pct' THEN
+						-- ELSEIF col.column_name = 'tenant_id_company_name' THEN
+						-- 	SELECT company_name INTO tenant_name FROM tenants WHERE id = record_data.tenant_id;
+						-- 	args := array_append(args, tenant_name::TEXT);
+						ELSIF col.column_name = 'electricitygrid_efs_error_margin_pct' THEN
 							SELECT elec.error_margin_pct FROM electricitygrid_efs elec INTO error_ef_grid
 							WHERE elec.id = record_data.electricitygrid_ef_id;
 							args := array_append(args, error_ef_grid::TEXT);
@@ -924,6 +1097,37 @@ BEGIN
 						ELSE
 	                        args := array_append(args, (new_json ->> col.column_name)::TEXT);
 							RAISE NOTICE '% :::: %', col.column_name, args;
+						END IF;
+
+					ELSIF col.column_name = 'instrument_error_error_margin_pct' THEN
+						
+						IF source_table NOT IN (
+							    'svac3i1i2_water_supplies',
+							    'svac3i8i5_watersupply_upstreams',
+							    'svac3i13i5_watersupply_downstreams'
+							) THEN
+							RAISE NOTICE 'AAAAAA 222 SOURCE_TABLE %',source_table;
+
+							IF record_data.source_vehicle_id IS NULL THEN
+								period_date := 
+			                                transform_foreignkey('period_value', 'period_lists', inventory_table, 'id', 'period_list_id', 'id',
+			                                                     (new_json ->> id_inventory_column)::BIGINT);
+								SELECT DATE_PART('year', period_date) INTO period_year;
+								
+								SELECT MAX(ie.ie_year) INTO max_ie_year FROM instrument_errors ie
+								JOIN source_materials sm ON ie.data_activity_id = sm.data_activity_id
+								WHERE sm.id = record_data.source_material_id
+								AND ie_year < period_year;
+	
+								SELECT ie.error_margin_pct INTO instrument_error_error_margin_pct FROM instrument_errors ie
+								JOIN source_materials sm ON ie.data_activity_id = sm.data_activity_id
+								WHERE sm.id = record_data.source_material_id AND ie.ie_year = max_ie_year;
+								RAISE NOTICE 'instrument_error_error_margin_pct VEHICLE %',instrument_error_error_margin_pct;
+							ELSE
+								instrument_error_error_margin_pct := NULL;
+								
+							END IF;
+							args := array_append(args, instrument_error_error_margin_pct::TEXT);
 						END IF;
 						
 					-- TABLE : svac3i3_td_loss_electricities
@@ -967,6 +1171,12 @@ BEGIN
 	                        args := array_append(args, (new_json ->> col.column_name)::TEXT);
 							RAISE NOTICE '% :::: %', col.column_name, args;	
 						END IF;
+					ELSIF col.column_name = 'employee_id_full_name' THEN --AND source_table IN ('svac36_accommodations','svac36_travel_departures','svac36_travel_returns','svac36_travel_inevents') THEN
+						
+
+						SELECT emp.full_name INTO employee_full_name FROM employees emp WHERE emp.id = record_data.employee_id;
+
+						args := array_append(args, employee_full_name::TEXT);
                     ELSE
                         args := array_append(args, (new_json ->> col.column_name)::TEXT);
 						RAISE NOTICE '% :::: %', col.column_name, args;
@@ -1065,7 +1275,7 @@ BEGIN
     RETURN NEW;
 END;
 
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql; 
 
 
 -- Drop old trigger if exists
@@ -1124,3 +1334,7 @@ SELECT * FROM svac3i9_freight_downstream_rdrs;
 --DELETE FROM svac15_wastewaters;
 --DELETE FROM svac3i5i2_offsite_wastewaters;
 DELETE FROM svac3i4i1_guest_transport_rdrs;
+DELETE FROM svac36_travel_returns;
+DELETE FROM svac36_travel_departures;
+DELETE FROM svac36_travel_inevents;
+DELETE FROM svac36_accommodations;

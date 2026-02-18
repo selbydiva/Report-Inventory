@@ -231,3 +231,5 @@ SELECT * FROM REPORT_DA
 SELECT * FROM svac3i13i4_electricity_downstream_rdrs;
 SELECT * FROM svac3i5i2_offsite_wastewater_rdrs;
 SELECT * FROM svac3i3_td_loss_electricity_rdrs;
+SELECT * FROM svac36_employee_btravel_rdrs;
+SELECT * FROM svac36_employee_btravels;
